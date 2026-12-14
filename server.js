@@ -6,7 +6,7 @@ const path = require('path');
 const app = express();
 app.use(express.json());
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 5050;
 const API_SECRET = process.env.API_SECRET;
 const EMAIL = process.env.MAGANGHUB_EMAIL;
 const PASSWORD = process.env.MAGANGHUB_PASSWORD;
@@ -38,10 +38,17 @@ app.post('/submit', async (req, res) => {
   }
 
   const { aktivitas, pembelajaran, kendala } = req.body;
-  if (!aktivitas || !pembelajaran) {
+  if (!aktivitas || !pembelajaran || !kendala) {
     return res.status(400).json({
       success: false,
-      error: 'Missing required fields: aktivitas, pembelajaran',
+      error: 'Missing required fields: aktivitas, pembelajaran, kendala',
+    });
+  }
+
+  if (aktivitas.length() < 100 || pembelajaran.length() < 100 || kendala.length() < 100 ) {
+    return res.status(400).json({
+      success: false,
+      error: 'Each form need at least 100 charachers',
     });
   }
 
