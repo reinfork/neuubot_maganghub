@@ -10,23 +10,114 @@ const PORT = process.env.PORT || 5050;
 const API_SECRET = process.env.API_SECRET;
 const EMAIL = process.env.MAGANGHUB_EMAIL;
 const PASSWORD = process.env.MAGANGHUB_PASSWORD;
-const AUTH_STATE_PATH = path.join('/app/data', 'auth.json');
+const AUTH_STATE_PATH = process.env.AUTH_STATE_PATH || path.join('/app/data', 'auth.json');
 
-// URLs and DOM selectors — update these after inspecting MagangHub in Chrome DevTools
+// URLs and DOM selectors — adjust form selectors if MagangHub's DOM uses different names
 const CONFIG = {
-  loginUrl: 'https://monev.maganghub.kemnaker.go.id/',
+  baseUrl: 'https://monev.maganghub.kemnaker.go.id/',
   attendanceUrl: 'https://monev.maganghub.kemnaker.go.id/dashboard/riwayat',
   selectors: {
-    emailInput: 'input[name="username"], input[type="email"]',
-    passwordInput: 'input[name="password"], input[type="password"]',
-    loginButton: 'button[type="submit"]',
-    addLogbookButton: 'button:has-text("Tambah"), a:has-text("Tambah")',
     aktivitasInput: 'textarea[name="aktivitas"]',
     pembelajaranInput: 'textarea[name="pembelajaran"]',
     kendalaInput: 'textarea[name="kendala"]',
     submitFormButton: 'button[type="submit"]:has-text("Simpan")',
   },
 };
+
+function getJakartaToday() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const get = (type) => parts.find((p) => p.type === type).value;
+  return {
+    year: Number(get('year')),
+    month: Number(get('month')),
+    day: Number(get('day')),
+    iso: `${get('year')}-${get('month')}-${get('day')}`,
+  };
+}
+
+function isLoginPage(url) {
+  return /login|auth|siapkerja|account\.kemnaker/i.test(url);
+}
+
+async function loginIfRedirected(page, context) {
+  const onLoginPage =
+    isLoginPage(page.url()) ||
+    (await page.getByRole('heading', { name: /^masuk$/i }).isVisible().catch(() => false));
+
+  if (!onLoginPage) {
+    return;
+  }
+
+  if (!EMAIL || !PASSWORD) {
+    throw new Error('MAGANGHUB_EMAIL and MAGANGHUB_PASSWORD must be set to authenticate');
+  }
+
+  const emailField = page
+    .getByLabel(/email atau nomor handphone/i)
+    .or(page.getByPlaceholder(/masukkan email atau nomor handphone/i))
+    .or(page.locator('input[name="username"], input[name="email"], input[type="email"], input[type="text"]'))
+    .first();
+
+  const passwordField = page
+    .getByLabel(/^password$/i)
+    .or(page.getByPlaceholder(/masukkan password/i))
+    .or(page.locator('input[name="password"], input[type="password"]'))
+    .first();
+
+  const loginButton = page
+    .getByRole('button', { name: /^masuk$/i })
+    .or(page.locator('button[type="submit"]'))
+    .first();
+
+  await emailField.fill(EMAIL);
+  await passwordField.fill(PASSWORD);
+  await Promise.all([
+    page.waitForURL((url) => !isLoginPage(url.toString()), { timeout: 30000 }),
+    loginButton.click(),
+  ]);
+  await page.waitForLoadState('networkidle');
+
+  fs.mkdirSync(path.dirname(AUTH_STATE_PATH), { recursive: true });
+  await context.storageState({ path: AUTH_STATE_PATH });
+
+  if (!page.url().includes('monev.maganghub.kemnaker.go.id')) {
+    await page.goto(CONFIG.baseUrl, { waitUntil: 'networkidle' });
+  }
+}
+
+async function selectTodayInCalendar(page) {
+  const { day, iso } = getJakartaToday();
+
+  const dateAttrCell = page
+    .locator(
+      `button[data-date="${iso}"], [data-date="${iso}"], button[data-day="${iso}"], td[data-date="${iso}"]`
+    )
+    .first();
+
+  if (await dateAttrCell.isVisible().catch(() => false)) {
+    await dateAttrCell.click();
+    await page.waitForLoadState('networkidle');
+    return;
+  }
+
+  const dayRegex = new RegExp(`^\\s*${day}\\s*$`);
+  const dayButtons = page
+    .locator('button:not([disabled]):not([aria-disabled="true"]), [role="gridcell"]:not([aria-disabled="true"])')
+    .filter({ hasText: dayRegex });
+
+  const count = await dayButtons.count();
+  if (count > 0) {
+    // Disambiguate leading/trailing month days: early days belong to current month first, late days last
+    const targetDay = day <= 15 ? dayButtons.first() : dayButtons.last();
+    await targetDay.click();
+    await page.waitForLoadState('networkidle');
+  }
+}
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok' });
@@ -75,42 +166,65 @@ app.post('/submit', async (req, res) => {
     page = await context.newPage();
     page.setDefaultTimeout(30000);
 
-    // 1. Navigate to MagangHub attendance page
-    await page.goto(CONFIG.attendanceUrl, { waitUntil: 'networkidle' });
+    // 1. Navigate to MagangHub Beranda (redirects to SIAPkerja login if unauthenticated)
+    await page.goto(CONFIG.baseUrl, { waitUntil: 'networkidle' });
 
-    // 2. If redirected to SIAPkerja login, authenticate and save cookies
-    if (page.url().includes('login') || page.url().includes('auth')) {
-      await page.fill(CONFIG.selectors.emailInput, EMAIL);
-      await page.fill(CONFIG.selectors.passwordInput, PASSWORD);
-      await page.click(CONFIG.selectors.loginButton);
+    // 2. Authenticate on redirected SIAPkerja login page if needed and persist session
+    await loginIfRedirected(page, context);
+
+    // 3. On Beranda, click "Isi Laporan Hari Ini" to open Riwayat Kehadiran / today's form
+    const fillTodayButton = page
+      .getByRole('button', { name: /isi laporan hari ini/i })
+      .or(page.getByRole('link', { name: /isi laporan hari ini/i }))
+      .or(page.getByText(/isi laporan hari ini/i))
+      .first();
+
+    if (await fillTodayButton.isVisible().catch(() => false)) {
+      await fillTodayButton.click();
       await page.waitForLoadState('networkidle');
-
-      await context.storageState({ path: AUTH_STATE_PATH });
-
-      if (!page.url().includes('maganghub')) {
-        await page.goto(CONFIG.attendanceUrl, { waitUntil: 'networkidle' });
-      }
+    } else if (!page.url().includes('/riwayat')) {
+      await page.goto(CONFIG.attendanceUrl, { waitUntil: 'networkidle' });
     }
 
-    // 3. Open the daily logbook modal/form if required
-    const addBtn = page.locator(CONFIG.selectors.addLogbookButton).first();
-    if (await addBtn.isVisible()) {
-      await addBtn.click();
+    // 4. Select today's date (Asia/Jakarta) on the calendar in case the last filled day is active
+    await selectTodayInCalendar(page);
+
+    // 5. Fill form fields from n8n payload
+    const aktivitasField = page
+      .locator(CONFIG.selectors.aktivitasInput)
+      .or(page.getByLabel(/aktivitas|kegiatan/i))
+      .or(page.getByPlaceholder(/aktivitas|kegiatan/i))
+      .first();
+
+    const pembelajaranField = page
+      .locator(CONFIG.selectors.pembelajaranInput)
+      .or(page.getByLabel(/pembelajaran|ilmu/i))
+      .or(page.getByPlaceholder(/pembelajaran/i))
+      .first();
+
+    const kendalaField = page
+      .locator(CONFIG.selectors.kendalaInput)
+      .or(page.getByLabel(/kendala|hambatan/i))
+      .or(page.getByPlaceholder(/kendala/i))
+      .first();
+
+    await aktivitasField.fill(aktivitas);
+    await pembelajaranField.fill(pembelajaran);
+    if (kendala && (await kendalaField.isVisible().catch(() => false))) {
+      await kendalaField.fill(kendala);
     }
 
-    // 4. Fill form fields from n8n payload
-    await page.fill(CONFIG.selectors.aktivitasInput, aktivitas);
-    await page.fill(CONFIG.selectors.pembelajaranInput, pembelajaran);
-    if (kendala) {
-      await page.fill(CONFIG.selectors.kendalaInput, kendala);
-    }
+    // 6. Submit and wait for confirmation table/toast to render
+    const submitButton = page
+      .locator(CONFIG.selectors.submitFormButton)
+      .or(page.getByRole('button', { name: /simpan|kirim|submit/i }))
+      .first();
 
-    // 5. Submit and wait for confirmation table/toast to render
-    await page.click(CONFIG.selectors.submitFormButton);
+    await submitButton.click();
     await page.waitForLoadState('networkidle');
     await page.waitForTimeout(2000);
 
-    // 6. Capture confirmation screenshot
+    // 7. Capture confirmation screenshot
     const screenshotBuffer = await page.screenshot({ type: 'png' });
 
     return res.json({
