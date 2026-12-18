@@ -138,7 +138,7 @@ app.post('/submit', async (req, res) => {
   }
 
   const { aktivitas, pembelajaran, kendala, dryRun = false, latitude, longitude } = req.body;
-  if (!aktivitas || !pembelajaran !kendala) {
+  if (!aktivitas || !pembelajaran || !kendala) {
     return res.status(400).json({
       success: false,
       error: 'Missing required fields: aktivitas, pembelajaran, kendala',
