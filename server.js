@@ -137,18 +137,29 @@ app.post('/submit', async (req, res) => {
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
 
-  const { aktivitas, pembelajaran, kendala, dryRun = false, latitude, longitude } = req.body;
-  if (!aktivitas || !pembelajaran || !kendala) {
+  const { aktivitas, pembelajaran, kendala, dryRun = false, latitude, longitude } = req.body || {};
+  if (
+    typeof aktivitas !== 'string' ||
+    typeof pembelajaran !== 'string' ||
+    typeof kendala !== 'string' ||
+    !aktivitas.trim() ||
+    !pembelajaran.trim() ||
+    !kendala.trim()
+  ) {
     return res.status(400).json({
       success: false,
       error: 'Missing required fields: aktivitas, pembelajaran, kendala',
     });
   }
 
-  if (aktivitas.length() < 100 || pembelajaran.length() < 100 || kendala.length() < 100 ) {
+  if (
+    aktivitas.trim().length < 100 ||
+    pembelajaran.trim().length < 100 ||
+    kendala.trim().length < 100
+  ) {
     return res.status(400).json({
       success: false,
-      error: 'Each form need at least 100 charachers',
+      error: 'Each form needs at least 100 characters',
     });
   }
 
